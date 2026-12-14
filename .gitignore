@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Build outputs
+.build_tmp/
+*.app/
+*.o
+*.zip
+*.dmg
