@@ -2,12 +2,34 @@ import Foundation
 import Cocoa
 import ApplicationServices
 
+enum SlideMode: String, CaseIterable {
+    case volume = "volume"
+    case brightness = "brightness"
+    case timeline = "timeline"
+
+    var arabicTitle: String {
+        switch self {
+        case .volume: return "الصوت (Volume)"
+        case .brightness: return "سطوع الشاشة (Brightness)"
+        case .timeline: return "شريط التايملاين (Timeline)"
+        }
+    }
+
+    var shortArabic: String {
+        switch self {
+        case .volume: return "الصوت"
+        case .brightness: return "السطوع"
+        case .timeline: return "التايملاين"
+        }
+    }
+}
+
 struct TouchPointInfo {
     let id: Int32
     let state: Int32
     let x: Float
     let y: Float
-    let isControllingVolume: Bool
+    let isControlling: Bool
 }
 
 final class TrackpadManager {
@@ -15,8 +37,22 @@ final class TrackpadManager {
 
     private enum GestureState {
         case idle
-        case armed(fingerID: Int32, startX: Float, startY: Float, startVolume: Float, armedAt: CFAbsoluteTime)
-        case sliding(fingerID: Int32, anchorX: Float, anchorVolume: Float, lastSentVolume: Float, lastUpdatedAt: CFAbsoluteTime)
+        case armed(
+            fingerIDs: Set<Int32>,
+            startX: Float,
+            startY: Float,
+            startValue: Float,
+            armedAt: CFAbsoluteTime
+        )
+        case sliding(
+            fingerIDs: Set<Int32>,
+            anchorX: Float,
+            anchorValue: Float,
+            lastSentValue: Float,
+            timelineStepAnchorX: Float,
+            timelineSteps: Int,
+            lastUpdatedAt: CFAbsoluteTime
+        )
     }
 
     private let lock = NSLock()
@@ -24,7 +60,7 @@ final class TrackpadManager {
     private var previousActiveIDs: Set<Int32> = []
     private var isMonitoring: Bool = false
 
-    // Cached settings (read on main/settings write, read lock-free in HID callback)
+    // Cached settings (safe for lock-free high-frequency HID callback reads)
     private let defaults = UserDefaults.standard
     private var _isEnabled: Bool
     private var _stripHeight: Float
@@ -32,8 +68,11 @@ final class TrackpadManager {
     private var _invertDirection: Bool
     private var _showHUD: Bool
     private var _freezeCursor: Bool
+    private var _requiredFingers: Int
+    private var _slideMode: SlideMode
+    private var _hotKeyPreset: HotKeyPreset
 
-    // Cursor freeze event tap
+    // Cursor & scroll freeze event tap
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
 
@@ -58,7 +97,7 @@ final class TrackpadManager {
         }
     }
 
-    /// Sensitivity multiplier: 1.0 means full trackpad width = 100% volume change.
+    /// Sensitivity multiplier: 1.0 means full trackpad width = 100% travel.
     var sensitivity: Float {
         get { _sensitivity }
         set {
@@ -97,10 +136,44 @@ final class TrackpadManager {
         }
     }
 
+    /// Number of fingers required on the top strip: 2 (default, prevents accidental touches) or 1.
+    var requiredFingers: Int {
+        get { _requiredFingers }
+        set {
+            let clamped = (newValue == 1) ? 1 : 2
+            _requiredFingers = clamped
+            defaults.set(clamped, forKey: "tvs_requiredFingers")
+            resetGesture()
+            DispatchQueue.main.async { self.onStateChanged?() }
+        }
+    }
+
+    /// Target action controlled by the top strip: volume, brightness, or timeline scrubbing.
+    var slideMode: SlideMode {
+        get { _slideMode }
+        set {
+            _slideMode = newValue
+            defaults.set(newValue.rawValue, forKey: "tvs_slideMode")
+            resetGesture()
+            DispatchQueue.main.async { self.onStateChanged?() }
+        }
+    }
+
+    /// Global keyboard shortcut to toggle Enable / Pause.
+    var hotKeyPreset: HotKeyPreset {
+        get { _hotKeyPreset }
+        set {
+            _hotKeyPreset = newValue
+            defaults.set(newValue.rawValue, forKey: "tvs_hotKeyPreset")
+            HotKeyManager.shared.register(preset: newValue)
+            DispatchQueue.main.async { self.onStateChanged?() }
+        }
+    }
+
     private(set) var connectedDeviceCount: Int = 0
 
     // Callbacks (invoked on Main Queue)
-    var onVolumeChanged: ((Float, Bool) -> Void)?
+    var onHUDUpdate: ((HUDDisplayState) -> Void)?
     var onTouchesUpdated: (([TouchPointInfo], Bool) -> Void)?
     var onStateChanged: (() -> Void)?
 
@@ -113,6 +186,21 @@ final class TrackpadManager {
         _invertDirection = defaults.bool(forKey: "tvs_invertDirection")
         _showHUD = defaults.object(forKey: "tvs_showHUD") as? Bool ?? true
         _freezeCursor = defaults.bool(forKey: "tvs_freezeCursor")
+
+        let savedFingers = defaults.integer(forKey: "tvs_requiredFingers")
+        _requiredFingers = (savedFingers == 1 || savedFingers == 2) ? savedFingers : 2
+
+        if let rawMode = defaults.string(forKey: "tvs_slideMode"), let mode = SlideMode(rawValue: rawMode) {
+            _slideMode = mode
+        } else {
+            _slideMode = .volume
+        }
+
+        if let rawHK = defaults.string(forKey: "tvs_hotKeyPreset"), let hk = HotKeyPreset(rawValue: rawHK) {
+            _hotKeyPreset = hk
+        } else {
+            _hotKeyPreset = .optCmdV
+        }
 
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
@@ -131,6 +219,9 @@ final class TrackpadManager {
     @discardableResult
     func startMonitoring() -> Int {
         _ = VolumeController.shared.refreshDeviceCache()
+        _ = BrightnessController.shared.refreshCache()
+        HotKeyManager.shared.register(preset: _hotKeyPreset)
+
         let count = Int(mt_start_monitoring(globalMTCallback))
         connectedDeviceCount = max(0, count)
         isMonitoring = count > 0
@@ -141,6 +232,7 @@ final class TrackpadManager {
 
     func stopMonitoring() {
         mt_stop_monitoring()
+        HotKeyManager.shared.unregister()
         isMonitoring = false
         connectedDeviceCount = 0
         disableEventTap()
@@ -151,6 +243,7 @@ final class TrackpadManager {
         mt_stop_monitoring()
         resetGesture()
         _ = VolumeController.shared.refreshDeviceCache()
+        _ = BrightnessController.shared.refreshCache()
         let count = Int(mt_start_monitoring(globalMTCallback))
         connectedDeviceCount = max(0, count)
         isMonitoring = count > 0
@@ -165,7 +258,7 @@ final class TrackpadManager {
         lock.unlock()
     }
 
-    // MARK: - Accessibility & Cursor Freeze
+    // MARK: - Accessibility & Cursor/Scroll Freeze
 
     func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
@@ -185,7 +278,9 @@ final class TrackpadManager {
 
     private func enableEventTap() {
         guard eventTap == nil else { return }
+        // Suppress both mouseMoved (1-finger) and scrollWheel (2-finger) while sliding on the top strip
         let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+            | CGEventMask(1 << CGEventType.scrollWheel.rawValue)
         let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -214,16 +309,16 @@ final class TrackpadManager {
         runLoopSource = nil
     }
 
-    fileprivate func shouldSuppressMouseMove() -> Bool {
+    fileprivate func shouldSuppressPointerOrScroll() -> Bool {
         guard _isEnabled, _freezeCursor else { return false }
         lock.lock()
         defer { lock.unlock() }
         let now = CFAbsoluteTimeGetCurrent()
         switch state {
-        case .sliding(_, _, _, _, let lastUpdatedAt):
-            return (now - lastUpdatedAt) < 0.20
+        case .sliding(_, _, _, _, _, _, let lastUpdatedAt):
+            return (now - lastUpdatedAt) < 0.22
         case .armed(_, _, _, _, let armedAt):
-            return (now - armedAt) < 0.14
+            return (now - armedAt) < 0.16
         case .idle:
             return false
         }
@@ -243,7 +338,6 @@ final class TrackpadManager {
             activeTouches.reserveCapacity(Int(count))
             for i in 0..<Int(count) {
                 let t = touches[i]
-                // States 3 (make touch) and 4 (touching) are active surface contacts
                 if t.state == 3 || t.state == 4 {
                     activeTouches.append(t)
                 }
@@ -255,94 +349,160 @@ final class TrackpadManager {
         let topThreshold = 1.0 - stripH
         let sens = _sensitivity
         let invert = _invertDirection
+        let reqFingers = _requiredFingers
+        let mode = _slideMode
         let now = CFAbsoluteTimeGetCurrent()
 
-        var targetVolumeToApply: Float? = nil
+        var targetVolume: Float? = nil
+        var targetBrightness: Float? = nil
+        var timelineAction: (forward: Bool, stepCount: Int)? = nil
         var isCurrentlySliding = false
-        var activeFingerForVolume: Int32? = nil
+        var activeControlIDs: Set<Int32> = []
 
         lock.lock()
         let currentIDs = Set(activeTouches.map { $0.identifier })
 
-        if !enabled || activeTouches.count != 1 {
+        if !enabled || activeTouches.count != reqFingers {
             state = .idle
-        } else if let touch = activeTouches.first {
+        } else {
+            // Compute centroid across required fingers (works identically for 1 or 2 fingers)
+            var sumX: Float = 0
+            var sumY: Float = 0
+            var minY: Float = 1.0
+            for t in activeTouches {
+                sumX += t.x
+                sumY += t.y
+                if t.y < minY { minY = t.y }
+            }
+            let cx = sumX / Float(reqFingers)
+            let cy = sumY / Float(reqFingers)
+
             switch state {
             case .idle:
-                // Only arm if finger FIRST touched down inside the top thin strip
-                let isNewTouch = !previousActiveIDs.contains(touch.identifier)
-                if isNewTouch && touch.y >= topThreshold {
-                    let snapshot = VolumeController.shared.refreshDeviceCache()
-                    let startVol = snapshot.muted ? 0.0 : snapshot.volume
+                // Anti-wander guard: at least one finger must have just touched down,
+                // centroid must be inside top strip, and no finger far below the strip
+                let hasNewTouch = !currentIDs.isSubset(of: previousActiveIDs)
+                let minAllowedY = (reqFingers == 2) ? (topThreshold - 0.05) : topThreshold
+                if hasNewTouch && cy >= topThreshold && minY >= minAllowedY {
+                    let startVal: Float
+                    switch mode {
+                    case .volume:
+                        let snap = VolumeController.shared.refreshDeviceCache()
+                        startVal = snap.muted ? 0.0 : snap.volume
+                    case .brightness:
+                        startVal = BrightnessController.shared.refreshCache()
+                    case .timeline:
+                        startVal = 0.0
+                    }
                     state = .armed(
-                        fingerID: touch.identifier,
-                        startX: touch.x,
-                        startY: touch.y,
-                        startVolume: startVol,
+                        fingerIDs: currentIDs,
+                        startX: cx,
+                        startY: cy,
+                        startValue: startVal,
                         armedAt: now
                     )
                 }
 
-            case .armed(let fingerID, let startX, let startY, let startVol, _):
-                if touch.identifier != fingerID || touch.y < (topThreshold - 0.08) {
+            case .armed(let fingerIDs, let startX, let startY, let startVal, _):
+                if currentIDs != fingerIDs || cy < (topThreshold - 0.08) {
                     state = .idle
                 } else {
-                    let dx = touch.x - startX
-                    let dy = touch.y - startY
+                    let dx = cx - startX
+                    let dy = cy - startY
                     if abs(dx) >= 0.010 && abs(dx) > abs(dy) * 1.15 {
-                        let rawVol = startVol + (invert ? -dx : dx) * sens
-                        let clampedVol = max(0.0, min(1.0, rawVol))
-                        state = .sliding(
-                            fingerID: fingerID,
-                            anchorX: startX,
-                            anchorVolume: startVol,
-                            lastSentVolume: clampedVol,
-                            lastUpdatedAt: now
-                        )
                         isCurrentlySliding = true
-                        activeFingerForVolume = fingerID
-                        targetVolumeToApply = clampedVol
-                    } else if abs(dy) > 0.025 {
+                        activeControlIDs = fingerIDs
+                        let signedDX = invert ? -dx : dx
+
+                        switch mode {
+                        case .volume:
+                            let clamped = max(0.0, min(1.0, startVal + signedDX * sens))
+                            targetVolume = clamped
+                            state = .sliding(
+                                fingerIDs: fingerIDs,
+                                anchorX: startX,
+                                anchorValue: startVal,
+                                lastSentValue: clamped,
+                                timelineStepAnchorX: cx,
+                                timelineSteps: 0,
+                                lastUpdatedAt: now
+                            )
+                        case .brightness:
+                            let clamped = max(0.0, min(1.0, startVal + signedDX * sens))
+                            targetBrightness = clamped
+                            state = .sliding(
+                                fingerIDs: fingerIDs,
+                                anchorX: startX,
+                                anchorValue: startVal,
+                                lastSentValue: clamped,
+                                timelineStepAnchorX: cx,
+                                timelineSteps: 0,
+                                lastUpdatedAt: now
+                            )
+                        case .timeline:
+                            let fwd = signedDX > 0
+                            timelineAction = (fwd, 1)
+                            state = .sliding(
+                                fingerIDs: fingerIDs,
+                                anchorX: startX,
+                                anchorValue: 0,
+                                lastSentValue: 0,
+                                timelineStepAnchorX: cx,
+                                timelineSteps: 1,
+                                lastUpdatedAt: now
+                            )
+                        }
+                    } else if abs(dy) > 0.028 {
                         state = .idle
                     }
                 }
 
-            case .sliding(let fingerID, var anchorX, var anchorVolume, let lastSentVolume, _):
-                if touch.identifier != fingerID || touch.y < (topThreshold - 0.14) {
+            case .sliding(let fingerIDs, var anchorX, var anchorValue, var lastSentValue, var stepAnchorX, var stepCount, _):
+                if currentIDs != fingerIDs || cy < (topThreshold - 0.14) {
                     state = .idle
                 } else {
                     isCurrentlySliding = true
-                    activeFingerForVolume = fingerID
+                    activeControlIDs = fingerIDs
 
-                    // Pure position-based formula from anchorX: stops instantaneously with ZERO drift!
-                    let dx = touch.x - anchorX
-                    let rawVol = anchorVolume + (invert ? -dx : dx) * sens
-                    let clampedVol = max(0.0, min(1.0, rawVol))
+                    switch mode {
+                    case .volume, .brightness:
+                        let dx = cx - anchorX
+                        let raw = anchorValue + (invert ? -dx : dx) * sens
+                        let clamped = max(0.0, min(1.0, raw))
+                        if raw < 0.0 || raw > 1.0 {
+                            anchorX = cx
+                            anchorValue = clamped
+                        }
+                        if abs(clamped - lastSentValue) >= 0.004 {
+                            lastSentValue = clamped
+                            if mode == .volume {
+                                targetVolume = clamped
+                            } else {
+                                targetBrightness = clamped
+                            }
+                        }
 
-                    // Re-anchor smoothly if user pushes past 0% or 100% so reversing is instant
-                    if rawVol < 0.0 || rawVol > 1.0 {
-                        anchorX = touch.x
-                        anchorVolume = clampedVol
+                    case .timeline:
+                        // Discrete scrub step scaled by sensitivity (higher sensitivity = tighter steps)
+                        let stepThreshold = max(0.018, 0.045 / sens)
+                        let diff = cx - stepAnchorX
+                        if abs(diff) >= stepThreshold {
+                            let fwd = invert ? (diff < 0) : (diff > 0)
+                            stepCount += 1
+                            stepAnchorX = cx
+                            timelineAction = (fwd, stepCount)
+                        }
                     }
 
-                    if abs(clampedVol - lastSentVolume) >= 0.004 {
-                        targetVolumeToApply = clampedVol
-                        state = .sliding(
-                            fingerID: fingerID,
-                            anchorX: anchorX,
-                            anchorVolume: anchorVolume,
-                            lastSentVolume: clampedVol,
-                            lastUpdatedAt: now
-                        )
-                    } else {
-                        state = .sliding(
-                            fingerID: fingerID,
-                            anchorX: anchorX,
-                            anchorVolume: anchorVolume,
-                            lastSentVolume: lastSentVolume,
-                            lastUpdatedAt: now
-                        )
-                    }
+                    state = .sliding(
+                        fingerIDs: fingerIDs,
+                        anchorX: anchorX,
+                        anchorValue: anchorValue,
+                        lastSentValue: lastSentValue,
+                        timelineStepAnchorX: stepAnchorX,
+                        timelineSteps: stepCount,
+                        lastUpdatedAt: now
+                    )
                 }
             }
         }
@@ -350,9 +510,18 @@ final class TrackpadManager {
         previousActiveIDs = currentIDs
         lock.unlock()
 
-        if let targetVol = targetVolumeToApply {
-            VolumeController.shared.setVolumeCoalesced(targetVol) { [weak self] vol, muted in
-                self?.onVolumeChanged?(vol, muted)
+        if let vol = targetVolume {
+            VolumeController.shared.setVolumeCoalesced(vol) { [weak self] v, muted in
+                self?.onHUDUpdate?(.volume(v, muted: muted))
+            }
+        } else if let bri = targetBrightness {
+            BrightnessController.shared.setBrightnessCoalesced(bri) { [weak self] b in
+                self?.onHUDUpdate?(.brightness(b))
+            }
+        } else if let tl = timelineAction {
+            TimelineController.shared.scrub(forward: tl.forward)
+            DispatchQueue.main.async { [weak self] in
+                self?.onHUDUpdate?(.timeline(forward: tl.forward, stepCount: tl.stepCount))
             }
         }
 
@@ -363,7 +532,7 @@ final class TrackpadManager {
                     state: t.state,
                     x: t.x,
                     y: t.y,
-                    isControllingVolume: (activeFingerForVolume == t.identifier)
+                    isControlling: activeControlIDs.contains(t.identifier)
                 )
             }
             DispatchQueue.main.async { [weak self] in
@@ -382,7 +551,7 @@ private let globalEventTapCallback: CGEventTapCallBack = { _, type, event, _ in
         TrackpadManager.shared.reenableEventTapIfNeeded()
         return Unmanaged.passUnretained(event)
     }
-    if type == .mouseMoved && TrackpadManager.shared.shouldSuppressMouseMove() {
+    if (type == .mouseMoved || type == .scrollWheel) && TrackpadManager.shared.shouldSuppressPointerOrScroll() {
         return nil
     }
     return Unmanaged.passUnretained(event)

@@ -28,6 +28,9 @@ swiftc \
     -import-objc-header "$SCRIPT_DIR/Sources/MultitouchBridge.h" \
     "$BUILD_TMP/MultitouchBridge.o" \
     "$SCRIPT_DIR/Sources/VolumeController.swift" \
+    "$SCRIPT_DIR/Sources/BrightnessController.swift" \
+    "$SCRIPT_DIR/Sources/TimelineController.swift" \
+    "$SCRIPT_DIR/Sources/HotKeyManager.swift" \
     "$SCRIPT_DIR/Sources/TrackpadManager.swift" \
     "$SCRIPT_DIR/Sources/VolumeHUDWindow.swift" \
     "$SCRIPT_DIR/Sources/TrackpadVisualizer.swift" \
@@ -37,6 +40,7 @@ swiftc \
     -framework CoreAudio \
     -framework AudioToolbox \
     -framework ApplicationServices \
+    -framework Carbon \
     -o "$MACOS_DIR/$APP_NAME"
 
 cp "$SCRIPT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"

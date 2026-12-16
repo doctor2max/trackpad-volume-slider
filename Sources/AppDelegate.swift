@@ -39,42 +39,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupManager() {
         let manager = TrackpadManager.shared
 
-        manager.onVolumeChanged = { [weak self] volume, muted in
+        manager.onHUDUpdate = { [weak self] display in
             guard let self = self else { return }
             if manager.showHUD {
-                self.hudWindow.show(volume: volume, muted: muted)
+                self.hudWindow.show(display)
             }
-            self.updateStatusIcon(volume: volume, muted: muted)
+            if case .volume(let v, let m) = display {
+                self.updateStatusIcon(volume: v, muted: m)
+            }
         }
 
         manager.onStateChanged = { [weak self] in
             self?.updateStatusIcon()
             self?.visualizerController?.syncFromManager()
         }
+
+        HotKeyManager.shared.onHotKeyPressed = { [weak self] in
+            guard let self = self else { return }
+            manager.isEnabled.toggle()
+            if manager.showHUD {
+                self.hudWindow.show(.statusToast(enabled: manager.isEnabled))
+            }
+        }
     }
 
     private func updateStatusIcon(volume: Float? = nil, muted: Bool? = nil) {
         guard let button = statusItem?.button else { return }
-        let enabled = TrackpadManager.shared.isEnabled
+        let manager = TrackpadManager.shared
+        let enabled = manager.isEnabled
 
         let symbolName: String
         if !enabled {
-            symbolName = "speaker.slash"
+            symbolName = "pause.circle"
         } else {
-            let isMuted = muted ?? VolumeController.shared.isMuted()
-            let vol = volume ?? VolumeController.shared.getVolume()
-            if isMuted || vol <= 0.005 {
-                symbolName = "speaker.slash.fill"
-            } else if vol < 0.35 {
-                symbolName = "speaker.wave.1.fill"
-            } else if vol < 0.7 {
-                symbolName = "speaker.wave.2.fill"
-            } else {
-                symbolName = "speaker.wave.3.fill"
+            switch manager.slideMode {
+            case .volume:
+                let isMuted = muted ?? VolumeController.shared.isMuted()
+                let vol = volume ?? VolumeController.shared.getVolume()
+                if isMuted || vol <= 0.005 {
+                    symbolName = "speaker.slash.fill"
+                } else if vol < 0.35 {
+                    symbolName = "speaker.wave.1.fill"
+                } else if vol < 0.7 {
+                    symbolName = "speaker.wave.2.fill"
+                } else {
+                    symbolName = "speaker.wave.3.fill"
+                }
+            case .brightness:
+                symbolName = "sun.max.fill"
+            case .timeline:
+                symbolName = "timeline.selection"
             }
         }
 
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Trackpad Volume Slider")
+            ?? NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: "Trackpad Volume Slider")
         image?.isTemplate = true
         button.image = image
         button.alphaValue = enabled ? 1.0 : 0.45
@@ -86,10 +105,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let manager = TrackpadManager.shared
 
-        // Header status
+        let fingerDesc = (manager.requiredFingers == 2) ? "إصبعين" : "إصبع واحد"
         let statusText = manager.isEnabled
-            ? "شريط الصوت العلوي: مفعّل (\(Int(round(manager.stripHeight * 100)))%)"
-            : "شريط الصوت العلوي: متوقف مؤقتاً"
+            ? "مفعّل: \(manager.slideMode.shortArabic) • \(fingerDesc) • \(Int(round(manager.stripHeight * 100)))%"
+            : "شريط التراك باد: متوقف مؤقتاً"
         let headerItem = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
         menu.addItem(headerItem)
@@ -103,11 +122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // Enable/Disable toggle
+        // Enable / Pause toggle (showing active global shortcut)
+        let hkSuffix = manager.hotKeyPreset.shortLabel.isEmpty ? "" : " (\(manager.hotKeyPreset.shortLabel))"
         let toggleItem = NSMenuItem(
-            title: manager.isEnabled ? "إيقاف مؤقت" : "تفعيل",
+            title: (manager.isEnabled ? "إيقاف مؤقت" : "تفعيل") + hkSuffix,
             action: #selector(toggleEnabled),
-            keyEquivalent: "e"
+            keyEquivalent: ""
         )
         toggleItem.target = self
         menu.addItem(toggleItem)
@@ -120,6 +140,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         vizItem.target = self
         menu.addItem(vizItem)
+
+        menu.addItem(.separator())
+
+        // Slide Mode Submenu (Volume / Brightness / Timeline)
+        let modeMenu = NSMenu()
+        for mode in SlideMode.allCases {
+            let item = NSMenuItem(title: mode.arabicTitle, action: #selector(selectSlideMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (manager.slideMode == mode) ? .on : .off
+            modeMenu.addItem(item)
+        }
+        let modeParent = NSMenuItem(title: "وظيفة الشريط العلوي (\(manager.slideMode.shortArabic))", action: nil, keyEquivalent: "")
+        modeParent.submenu = modeMenu
+        menu.addItem(modeParent)
+
+        // Finger Count Submenu (2 Fingers default vs 1 Finger)
+        let fingerMenu = NSMenu()
+        let fingerOptions: [(String, Int)] = [
+            ("إصبعين — افتراضي لمنع الأخطاء (2 Fingers)", 2),
+            ("إصبع واحد (1 Finger)", 1)
+        ]
+        for (title, count) in fingerOptions {
+            let item = NSMenuItem(title: title, action: #selector(selectFingerCount(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = count
+            item.state = (manager.requiredFingers == count) ? .on : .off
+            fingerMenu.addItem(item)
+        }
+        let fingerParent = NSMenuItem(title: "عدد الأصابع (\(fingerDesc))", action: nil, keyEquivalent: "")
+        fingerParent.submenu = fingerMenu
+        menu.addItem(fingerParent)
+
+        // Global Toggle Shortcut Submenu
+        let hkMenu = NSMenu()
+        for preset in HotKeyPreset.allCases {
+            let item = NSMenuItem(title: preset.displayTitle, action: #selector(selectHotKey(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = (manager.hotKeyPreset == preset) ? .on : .off
+            hkMenu.addItem(item)
+        }
+        let hkParent = NSMenuItem(title: "اختصار التشغيل والإيقاف", action: nil, keyEquivalent: "")
+        hkParent.submenu = hkMenu
+        menu.addItem(hkParent)
 
         menu.addItem(.separator())
 
@@ -163,22 +228,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         // Show Floating HUD
-        let hudItem = NSMenuItem(title: "إظهار شريط الصوت العائم (HUD)", action: #selector(toggleHUD), keyEquivalent: "")
+        let hudItem = NSMenuItem(title: "إظهار الشريط العائم (HUD)", action: #selector(toggleHUD), keyEquivalent: "")
         hudItem.target = self
         hudItem.state = manager.showHUD ? .on : .off
         menu.addItem(hudItem)
 
-        // Freeze Cursor while sliding
+        // Freeze Cursor & Scroll while sliding
         let freezeTitle = manager.isAccessibilityTrusted(prompt: false)
-            ? "تجميد المؤشر أثناء السحب"
-            : "تجميد المؤشر أثناء السحب (يتطلب إذن إمكانية الوصول)"
+            ? "تجميد المؤشر والتمرير أثناء السحب"
+            : "تجميد المؤشر والتمرير (يتطلب إذن إمكانية الوصول)"
         let freezeItem = NSMenuItem(title: freezeTitle, action: #selector(toggleFreezeCursor), keyEquivalent: "")
         freezeItem.target = self
         freezeItem.state = (manager.freezeCursor && manager.isAccessibilityTrusted(prompt: false)) ? .on : .off
         menu.addItem(freezeItem)
 
         // Invert direction
-        let invertItem = NSMenuItem(title: "عكس اتجاه السحب (يسار يرفع، يمين يخفض)", action: #selector(toggleInvert), keyEquivalent: "")
+        let invertItem = NSMenuItem(title: "عكس اتجاه السحب", action: #selector(toggleInvert), keyEquivalent: "")
         invertItem.target = self
         invertItem.state = manager.invertDirection ? .on : .off
         menu.addItem(invertItem)
@@ -191,7 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.state = isLaunchAtLoginEnabled() ? .on : .off
         menu.addItem(loginItem)
 
-        // Restart sensor (helpful if external Magic Trackpad reconnected)
+        // Restart sensor
         let restartItem = NSMenuItem(title: "إعادة الاتصال بالتراك باد", action: #selector(restartSensor), keyEquivalent: "r")
         restartItem.target = self
         menu.addItem(restartItem)
@@ -207,6 +272,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleEnabled() {
         TrackpadManager.shared.isEnabled.toggle()
+        if TrackpadManager.shared.showHUD {
+            hudWindow.show(.statusToast(enabled: TrackpadManager.shared.isEnabled))
+        }
     }
 
     @objc private func openVisualizer() {
@@ -221,6 +289,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         visualizerController?.showWindow(nil)
         visualizerController?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func selectSlideMode(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let mode = SlideMode(rawValue: raw) {
+            TrackpadManager.shared.slideMode = mode
+            if mode == .timeline && !TrackpadManager.shared.isAccessibilityTrusted(prompt: true) {
+                let alert = NSAlert()
+                alert.messageText = "إذن إمكانية الوصول مطلوب لوضع التايملاين"
+                alert.informativeText = "لتقديم وترجيع الفيديوهات والتايملاين عبر أسهم لوحة المفاتيح، فعّل البرنامج من:\nSystem Settings → Privacy & Security → Accessibility"
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func selectFingerCount(_ sender: NSMenuItem) {
+        if let count = sender.representedObject as? Int {
+            TrackpadManager.shared.requiredFingers = count
+        }
+    }
+
+    @objc private func selectHotKey(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let preset = HotKeyPreset(rawValue: raw) {
+            TrackpadManager.shared.hotKeyPreset = preset
+        }
     }
 
     @objc private func selectStripHeight(_ sender: NSMenuItem) {
@@ -246,8 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             manager.freezeCursor = true
             if !trusted {
                 let alert = NSAlert()
-                alert.messageText = "إذن إمكانية الوصول مطلوب لتجميد المؤشر"
-                alert.informativeText = "البرنامج يعمل للتحكم بالصوت مباشرة بدون هذا الإذن، لكن لتجميد مؤشر الماوس أثناء السحب على الشريط العلوي، فعّل البرنامج من:\nSystem Settings → Privacy & Security → Accessibility"
+                alert.messageText = "إذن إمكانية الوصول مطلوب لتجميد المؤشر والتمرير"
+                alert.informativeText = "لتجميد مؤشر الماوس ومنع التمرير الأفقي أثناء السحب على الشريط العلوي، فعّل البرنامج من:\nSystem Settings → Privacy & Security → Accessibility"
                 alert.runModal()
             }
         } else {

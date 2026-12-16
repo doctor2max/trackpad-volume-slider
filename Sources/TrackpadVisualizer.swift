@@ -10,6 +10,12 @@ final class TrackpadCanvasView: NSView {
     var stripHeight: Float = 0.12 {
         didSet { needsDisplay = true }
     }
+    var modeLabel: String = "الصوت" {
+        didSet { needsDisplay = true }
+    }
+    var accentColor: NSColor = NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 1.0) {
+        didSet { needsDisplay = true }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -17,11 +23,9 @@ final class TrackpadCanvasView: NSView {
         let padRect = bounds.insetBy(dx: 14, dy: 10)
         let padPath = NSBezierPath(roundedRect: padRect, xRadius: 16, yRadius: 16)
 
-        // Trackpad base
         NSColor.controlBackgroundColor.setFill()
         padPath.fill()
 
-        // Clip to trackpad interior for top strip
         NSGraphicsContext.saveGraphicsState()
         padPath.addClip()
 
@@ -33,27 +37,22 @@ final class TrackpadCanvasView: NSView {
             height: stripPixelHeight
         )
 
-        let stripColor = isSliding
-            ? NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 0.34)
-            : NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 0.18)
-        stripColor.setFill()
+        accentColor.withAlphaComponent(isSliding ? 0.34 : 0.18).setFill()
         NSBezierPath(rect: stripRect).fill()
 
-        // Dashed divider line at bottom of top strip
         let linePath = NSBezierPath()
         linePath.move(to: NSPoint(x: padRect.minX, y: stripRect.minY))
         linePath.line(to: NSPoint(x: padRect.maxX, y: stripRect.minY))
         linePath.lineWidth = 1.5
         let dash: [CGFloat] = [5, 4]
         linePath.setLineDash(dash, count: 2, phase: 0)
-        NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 0.85).setStroke()
+        accentColor.withAlphaComponent(0.85).setStroke()
         linePath.stroke()
 
-        // Strip label
-        let stripText = "منطقة الصوت العلوية (\(Int(round(stripHeight * 100)))%)" as NSString
+        let stripText = "منطقة \(modeLabel) العلوية (\(Int(round(stripHeight * 100)))%)" as NSString
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor(calibratedRed: 0.05, green: 0.58, blue: 0.70, alpha: 1.0)
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: accentColor
         ]
         let textSize = stripText.size(withAttributes: attrs)
         let textPoint = NSPoint(
@@ -62,7 +61,6 @@ final class TrackpadCanvasView: NSView {
         )
         stripText.draw(at: textPoint, withAttributes: attrs)
 
-        // Inactive area hint
         let hintText = "باقي التراك باد يعمل بشكل طبيعي" as NSString
         let hintAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .regular),
@@ -74,18 +72,17 @@ final class TrackpadCanvasView: NSView {
             withAttributes: hintAttrs
         )
 
-        // Draw live finger dots
         for t in touches {
             let cx = padRect.minX + CGFloat(t.x) * padRect.width
             let cy = padRect.minY + CGFloat(t.y) * padRect.height
-            let r: CGFloat = t.isControllingVolume ? 11 : 8
+            let r: CGFloat = t.isControlling ? 11 : 8
             let dotRect = NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
 
-            if t.isControllingVolume {
+            if t.isControlling {
                 let glowRect = dotRect.insetBy(dx: -5, dy: -5)
-                NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 0.28).setFill()
+                accentColor.withAlphaComponent(0.28).setFill()
                 NSBezierPath(ovalIn: glowRect).fill()
-                NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 1.0).setFill()
+                accentColor.setFill()
             } else {
                 NSColor.secondaryLabelColor.withAlphaComponent(0.65).setFill()
             }
@@ -94,7 +91,6 @@ final class TrackpadCanvasView: NSView {
 
         NSGraphicsContext.restoreGraphicsState()
 
-        // Trackpad outer border
         NSColor.separatorColor.setStroke()
         padPath.lineWidth = 1.5
         padPath.stroke()
@@ -103,14 +99,17 @@ final class TrackpadCanvasView: NSView {
 
 final class TrackpadVisualizerWindowController: NSWindowController {
     private let canvasView = TrackpadCanvasView()
+    private let modeSegment = NSSegmentedControl(labels: ["الصوت", "السطوع", "التايملاين"], trackingMode: .selectOne, target: nil, action: nil)
+    private let fingersSegment = NSSegmentedControl(labels: ["إصبعين (آمن)", "إصبع واحد"], trackingMode: .selectOne, target: nil, action: nil)
     private let stripSlider = NSSlider(value: 12, minValue: 6, maxValue: 25, target: nil, action: nil)
     private let stripValueLabel = NSTextField(labelWithString: "12%")
     private let sensSlider = NSSlider(value: 1.15, minValue: 0.5, maxValue: 2.2, target: nil, action: nil)
     private let sensValueLabel = NSTextField(labelWithString: "1.15x")
+    private let noteLabel = NSTextField(labelWithString: "")
 
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 360),
+            contentRect: NSRect(x: 0, y: 0, width: 450, height: 435),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -134,7 +133,23 @@ final class TrackpadVisualizerWindowController: NSWindowController {
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(canvasView)
 
-        let stripTitle = NSTextField(labelWithString: "سماكة الشريط العلوي:")
+        let modeTitle = NSTextField(labelWithString: "وظيفة الشريط:")
+        modeTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        modeTitle.translatesAutoresizingMaskIntoConstraints = false
+
+        modeSegment.translatesAutoresizingMaskIntoConstraints = false
+        modeSegment.target = self
+        modeSegment.action = #selector(modeChanged)
+
+        let fingersTitle = NSTextField(labelWithString: "عدد الأصابع:")
+        fingersTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        fingersTitle.translatesAutoresizingMaskIntoConstraints = false
+
+        fingersSegment.translatesAutoresizingMaskIntoConstraints = false
+        fingersSegment.target = self
+        fingersSegment.action = #selector(fingersChanged)
+
+        let stripTitle = NSTextField(labelWithString: "سماكة الشريط:")
         stripTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         stripTitle.translatesAutoresizingMaskIntoConstraints = false
 
@@ -158,29 +173,40 @@ final class TrackpadVisualizerWindowController: NSWindowController {
         sensValueLabel.alignment = .right
         sensValueLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let noteLabel = NSTextField(labelWithString: "ضع إصبعاً واحداً في الشريط العلوي واسحب يميناً لرفع الصوت أو يساراً لخفضه.")
         noteLabel.font = NSFont.systemFont(ofSize: 11.5)
         noteLabel.textColor = .secondaryLabelColor
         noteLabel.alignment = .center
         noteLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        contentView.addSubview(stripTitle)
-        contentView.addSubview(stripSlider)
-        contentView.addSubview(stripValueLabel)
-        contentView.addSubview(sensTitle)
-        contentView.addSubview(sensSlider)
-        contentView.addSubview(sensValueLabel)
-        contentView.addSubview(noteLabel)
+        for v in [modeTitle, modeSegment, fingersTitle, fingersSegment, stripTitle, stripSlider, stripValueLabel, sensTitle, sensSlider, sensValueLabel, noteLabel] {
+            contentView.addSubview(v)
+        }
 
         NSLayoutConstraint.activate([
             canvasView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
             canvasView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
             canvasView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
-            canvasView.heightAnchor.constraint(equalToConstant: 215),
+            canvasView.heightAnchor.constraint(equalToConstant: 205),
 
-            stripTitle.topAnchor.constraint(equalTo: canvasView.bottomAnchor, constant: 14),
+            modeTitle.topAnchor.constraint(equalTo: canvasView.bottomAnchor, constant: 14),
+            modeTitle.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            modeTitle.widthAnchor.constraint(equalToConstant: 105),
+
+            modeSegment.centerYAnchor.constraint(equalTo: modeTitle.centerYAnchor),
+            modeSegment.leadingAnchor.constraint(equalTo: modeTitle.trailingAnchor, constant: 8),
+            modeSegment.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+
+            fingersTitle.topAnchor.constraint(equalTo: modeTitle.bottomAnchor, constant: 14),
+            fingersTitle.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            fingersTitle.widthAnchor.constraint(equalToConstant: 105),
+
+            fingersSegment.centerYAnchor.constraint(equalTo: fingersTitle.centerYAnchor),
+            fingersSegment.leadingAnchor.constraint(equalTo: fingersTitle.trailingAnchor, constant: 8),
+            fingersSegment.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+
+            stripTitle.topAnchor.constraint(equalTo: fingersTitle.bottomAnchor, constant: 16),
             stripTitle.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
-            stripTitle.widthAnchor.constraint(equalToConstant: 125),
+            stripTitle.widthAnchor.constraint(equalToConstant: 105),
 
             stripValueLabel.centerYAnchor.constraint(equalTo: stripTitle.centerYAnchor),
             stripValueLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
@@ -192,7 +218,7 @@ final class TrackpadVisualizerWindowController: NSWindowController {
 
             sensTitle.topAnchor.constraint(equalTo: stripTitle.bottomAnchor, constant: 14),
             sensTitle.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
-            sensTitle.widthAnchor.constraint(equalToConstant: 125),
+            sensTitle.widthAnchor.constraint(equalToConstant: 105),
 
             sensValueLabel.centerYAnchor.constraint(equalTo: sensTitle.centerYAnchor),
             sensValueLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
@@ -209,18 +235,49 @@ final class TrackpadVisualizerWindowController: NSWindowController {
     }
 
     func syncFromManager() {
-        let h = TrackpadManager.shared.stripHeight
-        let s = TrackpadManager.shared.sensitivity
+        let mgr = TrackpadManager.shared
+        let h = mgr.stripHeight
+        let s = mgr.sensitivity
+
         canvasView.stripHeight = h
+        canvasView.modeLabel = mgr.slideMode.shortArabic
+        switch mgr.slideMode {
+        case .volume:
+            modeSegment.selectedSegment = 0
+            canvasView.accentColor = NSColor(calibratedRed: 0.08, green: 0.74, blue: 0.86, alpha: 1.0)
+        case .brightness:
+            modeSegment.selectedSegment = 1
+            canvasView.accentColor = NSColor(calibratedRed: 0.96, green: 0.68, blue: 0.14, alpha: 1.0)
+        case .timeline:
+            modeSegment.selectedSegment = 2
+            canvasView.accentColor = NSColor(calibratedRed: 0.16, green: 0.80, blue: 0.50, alpha: 1.0)
+        }
+
+        fingersSegment.selectedSegment = (mgr.requiredFingers == 2) ? 0 : 1
         stripSlider.doubleValue = Double(h * 100.0)
         stripValueLabel.stringValue = "\(Int(round(h * 100)))%"
         sensSlider.doubleValue = Double(s)
         sensValueLabel.stringValue = String(format: "%.2fx", s)
+
+        let fingerText = (mgr.requiredFingers == 2) ? "إصبعين" : "إصبعاً واحداً"
+        noteLabel.stringValue = "ضع \(fingerText) في الشريط العلوي واسحب يميناً أو يساراً للتحكم بـ \(mgr.slideMode.shortArabic)."
     }
 
     func updateTouches(_ touches: [TouchPointInfo], isSliding: Bool) {
         canvasView.touches = touches
         canvasView.isSliding = isSliding
+    }
+
+    @objc private func modeChanged() {
+        let modes: [SlideMode] = [.volume, .brightness, .timeline]
+        let idx = modeSegment.selectedSegment
+        if idx >= 0 && idx < modes.count {
+            TrackpadManager.shared.slideMode = modes[idx]
+        }
+    }
+
+    @objc private func fingersChanged() {
+        TrackpadManager.shared.requiredFingers = (fingersSegment.selectedSegment == 0) ? 2 : 1
     }
 
     @objc private func stripSliderChanged() {
