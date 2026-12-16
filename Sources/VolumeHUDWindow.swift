@@ -5,6 +5,7 @@ enum HUDDisplayState {
     case brightness(Float)
     case timeline(forward: Bool, stepCount: Int)
     case statusToast(enabled: Bool)
+    case permissionRequired(String)
 }
 
 final class VolumeHUDWindow: NSPanel {
@@ -177,6 +178,15 @@ final class VolumeHUDWindow: NSPanel {
             )
             iconView.contentTintColor = enabled ? aqua : .secondaryLabelColor
             toastLabel.stringValue = enabled ? "شريط التراك باد: مفعّل" : "شريط التراك باد: متوقف مؤقتاً"
+
+        case .permissionRequired(let message):
+            barTrack.isHidden = true
+            valueLabel.isHidden = true
+            toastLabel.isHidden = false
+
+            iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+            iconView.contentTintColor = amber
+            toastLabel.stringValue = message
         }
 
         positionOnMainScreen()

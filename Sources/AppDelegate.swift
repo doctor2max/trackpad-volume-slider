@@ -120,6 +120,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         devItem.isEnabled = false
         menu.addItem(devItem)
 
+        if manager.slideMode == .timeline && !manager.isAccessibilityTrusted(prompt: false) {
+            let warnItem = NSMenuItem(
+                title: "⚠️ فعّل إذن إمكانية الوصول ليعمل التايملاين",
+                action: #selector(promptAccessibilityForTimeline),
+                keyEquivalent: ""
+            )
+            warnItem.target = self
+            menu.addItem(warnItem)
+        }
+
         menu.addItem(.separator())
 
         // Enable / Pause toggle (showing active global shortcut)
@@ -295,12 +305,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let raw = sender.representedObject as? String, let mode = SlideMode(rawValue: raw) {
             TrackpadManager.shared.slideMode = mode
             if mode == .timeline && !TrackpadManager.shared.isAccessibilityTrusted(prompt: true) {
-                let alert = NSAlert()
-                alert.messageText = "إذن إمكانية الوصول مطلوب لوضع التايملاين"
-                alert.informativeText = "لتقديم وترجيع الفيديوهات والتايملاين عبر أسهم لوحة المفاتيح، فعّل البرنامج من:\nSystem Settings → Privacy & Security → Accessibility"
-                alert.runModal()
+                promptAccessibilityForTimeline()
             }
         }
+    }
+
+    @objc private func promptAccessibilityForTimeline() {
+        _ = TrackpadManager.shared.isAccessibilityTrusted(prompt: true)
+        let alert = NSAlert()
+        alert.messageText = "إذن إمكانية الوصول مطلوب لوضع التايملاين"
+        alert.informativeText = "لتقديم وترجيع الفيديوهات والتايملاين عبر أسهم لوحة المفاتيح، فعّل البرنامج من:\nSystem Settings → Privacy & Security → Accessibility\n\nملاحظة: إذا كان البرنامج مضافاً مسبقاً بعد التحديث، أزل التفعيل وأعد تشغيله أو احذفه (-) وأضفه من جديد."
+        alert.runModal()
     }
 
     @objc private func selectFingerCount(_ sender: NSMenuItem) {

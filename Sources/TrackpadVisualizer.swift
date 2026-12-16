@@ -272,7 +272,14 @@ final class TrackpadVisualizerWindowController: NSWindowController {
         let modes: [SlideMode] = [.volume, .brightness, .timeline]
         let idx = modeSegment.selectedSegment
         if idx >= 0 && idx < modes.count {
-            TrackpadManager.shared.slideMode = modes[idx]
+            let mode = modes[idx]
+            TrackpadManager.shared.slideMode = mode
+            if mode == .timeline && !TrackpadManager.shared.isAccessibilityTrusted(prompt: true) {
+                let alert = NSAlert()
+                alert.messageText = "إذن إمكانية الوصول مطلوب لوضع التايملاين"
+                alert.informativeText = "لتقديم وترجيع الفيديوهات والتايملاين، فعّل البرنامج من:\nSystem Settings → Privacy & Security → Accessibility\n\nملاحظة: إذا كان البرنامج مضافاً مسبقاً بعد التحديث، أزل التفعيل وأعد تشغيله أو احذفه (-) وأضفه من جديد."
+                alert.runModal()
+            }
         }
     }
 

@@ -519,9 +519,13 @@ final class TrackpadManager {
                 self?.onHUDUpdate?(.brightness(b))
             }
         } else if let tl = timelineAction {
-            TimelineController.shared.scrub(forward: tl.forward)
+            let posted = TimelineController.shared.scrub(forward: tl.forward)
             DispatchQueue.main.async { [weak self] in
-                self?.onHUDUpdate?(.timeline(forward: tl.forward, stepCount: tl.stepCount))
+                if posted {
+                    self?.onHUDUpdate?(.timeline(forward: tl.forward, stepCount: tl.stepCount))
+                } else {
+                    self?.onHUDUpdate?(.permissionRequired("فعّل إذن إمكانية الوصول للتايملاين"))
+                }
             }
         }
 
